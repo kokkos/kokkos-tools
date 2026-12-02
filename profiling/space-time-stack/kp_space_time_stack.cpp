@@ -1,22 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 // SPDX-FileCopyrightText: Copyright Contributors to the Kokkos project
-#include <cstdint>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cassert>
 #include <cinttypes>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <iostream>
 #include <ios>
 #include <iomanip>
-#include <fstream>
-#include <cstdlib>
 #include <memory>
-#include <string>
+#include <mutex>
 #include <set>
-#include <cassert>
-#include <queue>
 #include <regex>
 #include <sstream>
+#include <string>
 #include <sys/resource.h>
-#include <algorithm>
-#include <cstring>
+#include <queue>
+#include <vector>
 
 #include "utils/demangle.hpp"
 
@@ -25,8 +29,6 @@
 #if USE_MPI
 #include <mpi.h>
 #endif
-
-#include <chrono>
 
 namespace KokkosTools {
 namespace SpaceTimeStack {
@@ -146,7 +148,7 @@ struct StackNode {
   std::int64_t total_number_of_kernel_calls;  // Counts all kernel calls (but
                                               // not region calls) this node and
                                               // below this node in the tree
-  Now start_time;
+
   StackNode(StackNode* parent_in, std::string&& name_in, StackKind kind_in)
       : parent(parent_in),
         name(std::move(name_in)),
@@ -179,6 +181,9 @@ struct StackNode {
     }
     return full_name;
   }
+  // Not thread-safe by itself: callers must hold State::mutex.
+  // The start time is kept by the caller (per thread), not in the node, since
+  // several threads may be inside the same node at once.
   void begin() {
     number_of_calls++;
 
@@ -186,10 +191,9 @@ struct StackNode {
     if (kind == STACK_FOR || kind == STACK_REDUCE || kind == STACK_SCAN ||
         kind == STACK_COPY)
       total_number_of_kernel_calls++;
-    start_time = now();
   }
-  void end(Now const& end_time) {
-    auto runtime = (end_time - start_time);
+  void end(Now const& end_time, Now const& begin_time) {
+    auto runtime = (end_time - begin_time);
     total_runtime += runtime;
   }
   void adopt() {
@@ -634,13 +638,48 @@ struct Allocations {
   }
 };
 
+// Per-thread call stack. The profile tree (StackNode) is shared between
+// threads and protected by State::mutex, but each thread tracks its own
+// current position and its own begin timestamps so that nesting is correct
+// when several threads emit events concurrently.
+struct ThreadStack {
+  StackNode* frame       = nullptr;
+  std::uint64_t state_id = 0;  // which State this stack belongs to
+  std::vector<Now> starts;
+};
+
+inline std::atomic<std::uint64_t>& state_counter() {
+  static std::atomic<std::uint64_t> c{0};
+  return c;
+}
+
+inline ThreadStack& thread_stack() {
+  thread_local ThreadStack ts;
+  return ts;
+}
+
 struct State {
   StackNode stack_root;
-  StackNode* stack_frame;
+  Now root_start;
+  std::uint64_t id;
+  std::mutex mutex;  // protects the tree, allocations, and counters
   Allocations current_allocations[NSPACES];
   Allocations hwm_allocations[NSPACES];
-  State() : stack_root(nullptr, "", STACK_REGION), stack_frame(&stack_root) {
-    stack_frame->begin();
+  State() : stack_root(nullptr, "", STACK_REGION), id(++state_counter()) {
+    stack_root.begin();
+    root_start = now();
+  }
+
+  // Returns the calling thread's stack, (re)initialised to the root if it
+  // was created for a previous State.
+  ThreadStack& local() {
+    auto& ts = thread_stack();
+    if (ts.state_id != id) {
+      ts.state_id = id;
+      ts.frame    = &stack_root;
+      ts.starts.clear();
+    }
+    return ts;
   }
   ~State() {
     bool mpi_usable = false;
@@ -650,12 +689,14 @@ struct State {
     if (static_cast<bool>(mpi_initialized)) mpi_usable = true;
 #endif
     auto end_time = now();
-    if (stack_frame != &stack_root) {
-      std::cerr << "Program ended before \"" << stack_frame->get_full_name()
+    // Only the finalizing thread's stack can be checked here.
+    auto& ts = local();
+    if (ts.frame != &stack_root) {
+      std::cerr << "Program ended before \"" << ts.frame->get_full_name()
                 << "\" ended\n";
       abort();
     }
-    stack_frame->end(end_time);
+    stack_root.end(end_time, root_start);
     stack_root.adopt();
     stack_root.reduce_over_mpi(mpi_usable);
     if (getenv("KOKKOS_PROFILE_EXPORT_JSON")) {
@@ -744,22 +785,38 @@ struct State {
 
   void begin_frame(const char* name, StackKind kind) {
     std::string name_str(demangleNameKokkos(name));
-    stack_frame = stack_frame->get_child(std::move(name_str), kind);
-    stack_frame->begin();
+    auto& ts = local();
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      ts.frame = ts.frame->get_child(std::move(name_str), kind);
+      ts.frame->begin();
+    }
+    ts.starts.push_back(now());
   }
   void end_frame(Now end_time) {
-    stack_frame->end(end_time);
-    stack_frame = stack_frame->parent;
+    auto& ts = local();
+    if (ts.starts.empty() || ts.frame == &stack_root) {
+      std::cerr << "end event without matching begin on this thread\n";
+      abort();
+    }
+    Now begin_time = ts.starts.back();
+    ts.starts.pop_back();
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      ts.frame->end(end_time, begin_time);
+    }
+    ts.frame = ts.frame->parent;
   }
   std::uint64_t begin_kernel(const char* name, StackKind kind) {
     begin_frame(name, kind);
-    return reinterpret_cast<std::uint64_t>(stack_frame);
+    return reinterpret_cast<std::uint64_t>(local().frame);
   }
   void end_kernel(std::uint64_t kernid) {
     auto end_time    = now();
+    auto& ts         = local();
     auto expect_node = reinterpret_cast<StackNode*>(kernid);
-    if (expect_node != stack_frame) {
-      std::cerr << "Expected \"" << stack_frame->get_full_name()
+    if (expect_node != ts.frame) {
+      std::cerr << "Expected \"" << ts.frame->get_full_name()
                 << "\" to end, got different kernel ID\n";
       abort();
     }
@@ -769,8 +826,9 @@ struct State {
   void pop_region() { end_frame(now()); }
   void allocate(Space space, const char* name, const void* ptr,
                 std::uint64_t size) {
-    current_allocations[space].allocate(std::string(name), ptr, size,
-                                        stack_frame);
+    auto* frame = local().frame;
+    std::lock_guard<std::mutex> lock(mutex);
+    current_allocations[space].allocate(std::string(name), ptr, size, frame);
     if (current_allocations[space].total_size >
         hwm_allocations[space].total_size) {
       hwm_allocations[space] = current_allocations[space];
@@ -778,8 +836,9 @@ struct State {
   }
   void deallocate(Space space, const char* name, const void* ptr,
                   std::uint64_t size) {
-    current_allocations[space].deallocate(std::string(name), ptr, size,
-                                          stack_frame);
+    auto* frame = local().frame;
+    std::lock_guard<std::mutex> lock(mutex);
+    current_allocations[space].deallocate(std::string(name), ptr, size, frame);
   }
   void begin_deep_copy(Space dst_space, const char* dst_name, const void*,
                        Space src_space, const char* src_name, const void*,
