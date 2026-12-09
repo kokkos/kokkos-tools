@@ -34,3 +34,14 @@ if(KokkosTools_ENABLE_MPI)
     APPEND PROPERTY ENVIRONMENT "OMPI_ALLOW_RUN_AS_ROOT=1;OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1"
   )
 endif()
+
+# Standalone multithreaded stress test. It compiles the tool source directly
+# (no Kokkos/GTest main)
+add_executable(test_space_time_stack_multithreaded test_multithreaded.cpp)
+find_package(Threads REQUIRED)
+target_link_libraries(test_space_time_stack_multithreaded PRIVATE Threads::Threads)
+if(KokkosTools_ENABLE_MPI)
+  target_link_libraries(test_space_time_stack_multithreaded PRIVATE MPI::MPI_CXX)
+endif()
+add_test(NAME test_space_time_stack_multithreaded
+         COMMAND $<TARGET_FILE:test_space_time_stack_multithreaded>)
